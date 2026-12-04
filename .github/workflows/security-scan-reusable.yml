@@ -1,12 +1,12 @@
 name: Security scan (reusable)
 
-# Free SAST + SCA + Secrets scanning (Semgrep + Trivy + Gitleaks), as a
-# `workflow_call` reusable workflow. Decided with Frederico as a no-cost
-# alternative to Veracode. Three independent jobs, each uploading its own
+# Free SAST + SCA + Secrets scanning (Semgrep + Trivy + Gitleaks + TruffleHog),
+# as a `workflow_call` reusable workflow. Decided with Frederico as a no-cost
+# alternative to Veracode. Four independent jobs, each uploading its own
 # SARIF under its own category.
 #
 # REPORT-ONLY BY DESIGN: every scan step is `continue-on-error` (and the
-# gitleaks run swallows its own exit 1), so a finding never fails the build.
+# gitleaks and trufflehog runs swallow their own exit codes), so a finding never fails the build.
 # This is a reporting pipeline, not a merge gate, and it must not become one
 # without a deliberate decision — a repo-wide gate that reddens 61 repos at
 # once is the failure mode `app-release.yml` already taught this estate.
@@ -124,11 +124,30 @@ name: Security scan (reusable)
 # failure loud everywhere else. Asserted by
 # `test_the_sarif_upload_steps_are_never_best_effort`.
 #
+# ── TRUFFLEHOG (added after the 61-copy extraction) ───────────────────────
+# A fourth secrets scanner beside Gitleaks and Trivy: it runs 800+ detectors
+# and, unlike the other two, can VERIFY a candidate against the issuing
+# provider (`Verified: true` = the credential is live). Same full-history
+# checkout as Gitleaks. Deliberately the OSS CLI, not a paid wrapper.
+#
+# Scope choice: report ALL findings, not `--only-verified`. Unverified hits
+# are noisy but a rotated-yet-still-in-history key is still worth knowing
+# about, and verification itself is a best-effort network call that fails
+# open on an air-gapped runner. The SARIF carries `verified` per result, so
+# triage can filter. To go verified-only, add `--only-verified` to the run
+# step (a deliberate decision, not a default).
+#
+# TruffleHog has no native SARIF output, so its JSON lines are converted by
+# a small stdlib script (step "Convert TruffleHog JSON to SARIF"). The raw
+# JSON is NEVER uploaded or retained: it contains the plaintext secret
+# (`Raw`), and run artifacts are world-readable on a public repo. The SARIF
+# carries detector, file, line, commit and verified flag only.
+#
 # ── ONE DELIBERATE ADDITION VS THE 61 COPIES ──────────────────────────────
-# The three `.sarif` files are ALSO always uploaded as run artifacts
+# The `.sarif` files are ALSO always uploaded as run artifacts
 # (`actions/upload-artifact`, `if: always()`). This is the only behaviour
 # this file adds, and it exists because of the input above: a private caller
-# with `sarif_upload: false` would otherwise run three scans and keep none of
+# with `sarif_upload: false` would otherwise run four scans and keep none of
 # their findings anywhere a human could read them. With the artifact, every
 # caller gets inspectable output regardless of its Advanced Security status —
 # which is also what makes a canary verifiable on a private repo, where
@@ -314,6 +333,98 @@ jobs:
         with:
           name: gitleaks-sarif
           path: gitleaks.sarif
+          if-no-files-found: warn
+
+  trufflehog:
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Full history, same reasoning as the gitleaks job.
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install TruffleHog
+        # OSS CLI release binary, pinned. Release assets are named
+        # linux_amd64 / linux_arm64 (not x64 like gitleaks).
+        run: |
+          ARCH=$(uname -m)
+          case "$ARCH" in
+            x86_64) TH_ARCH=amd64 ;;
+            aarch64) TH_ARCH=arm64 ;;
+            *) TH_ARCH="$ARCH" ;;
+          esac
+          curl -sSfL "https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.1/trufflehog_3.100.1_linux_${TH_ARCH}.tar.gz" \
+            | tar -xz trufflehog
+      - name: Run TruffleHog (secrets in git history)
+        id: th_scan
+        # Reports all findings (verified and unverified); see the header.
+        # Report-only via `continue-on-error`, NOT `|| true`: trufflehog exits
+        # 0 on findings (no `--fail`) and non-zero only when the scan itself
+        # broke (e.g. clone failure). Masking that would leave an empty JSONL
+        # that converts to a zero-finding SARIF, indistinguishable from a
+        # clean scan. A failed scan stays a red step and publishes nothing.
+        # Results go to a JSON-lines file that is converted below and never
+        # uploaded as-is (it holds secrets).
+        continue-on-error: true
+        run: ./trufflehog git file://. --json --no-update > trufflehog.jsonl
+      - name: Convert TruffleHog JSON to SARIF
+        if: always() && steps.th_scan.outcome == 'success'
+        run: |
+          python3 - <<'PY'
+          import json
+
+          rules, results = {}, []
+          try:
+              fh = open("trufflehog.jsonl")
+          except OSError:
+              fh = None
+          for line in (fh or []):
+              try:
+                  f = json.loads(line)
+              except ValueError:
+                  continue
+              if not isinstance(f, dict) or "DetectorName" not in f:
+                  continue
+              git = ((f.get("SourceMetadata") or {}).get("Data") or {}).get("Git") or {}
+              rid = str(f["DetectorName"])
+              rules.setdefault(rid, {"id": rid, "name": rid})
+              verified = bool(f.get("Verified"))
+              results.append({
+                  "ruleId": rid,
+                  "level": "error" if verified else "warning",
+                  "message": {"text": f"{rid} secret ({'VERIFIED live' if verified else 'unverified'}) in commit {git.get('commit', '?')}"},
+                  "properties": {"verified": verified},
+                  "locations": [{"physicalLocation": {
+                      "artifactLocation": {"uri": git.get("file") or "unknown"},
+                      "region": {"startLine": max(int(git.get("line") or 1), 1)},
+                  }}],
+              })
+          sarif = {
+              "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+              "version": "2.1.0",
+              "runs": [{
+                  "tool": {"driver": {"name": "TruffleHog", "rules": list(rules.values())}},
+                  "results": results,
+              }],
+          }
+          with open("trufflehog.sarif", "w") as out:
+              json.dump(sarif, out)
+          PY
+          rm -f trufflehog.jsonl
+      - name: Upload SARIF
+        if: always() && inputs.sarif_upload && steps.th_scan.outcome == 'success'
+        uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4
+        with:
+          sarif_file: trufflehog.sarif
+          category: trufflehog
+      - name: Retain SARIF artifact
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: trufflehog-sarif
+          path: trufflehog.sarif
           if-no-files-found: warn
 
 # ── CALLER CHECKLIST ──────────────────────────────────────────────────────

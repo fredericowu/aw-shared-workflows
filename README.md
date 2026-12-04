@@ -10,7 +10,7 @@ repos. One file, several callers, no copy-paste drift.
 | `.github/workflows/code-review-reusable.yml` | The Dev Team's PR review → merge lifecycle: one blocking review, then clearance on green CI (`workflow_call`). |
 | `.github/workflows/devteam-nudge-reusable.yml` | Posts a PR's live state to the Agents Platform so it can wake the coder / ask / wait (`workflow_call`). Called by the label caller. |
 | `.github/workflows/devteam-nudge.yml` | This repo's own caller for the human `devteam:awaiting-fixes` label; the reference copy consumers get. |
-| `.github/workflows/security-scan-reusable.yml` | Weekly Semgrep + Trivy + Gitleaks scan, SARIF to code scanning (`workflow_call`). |
+| `.github/workflows/security-scan-reusable.yml` | Weekly Semgrep + Trivy + Gitleaks + TruffleHog scan, SARIF to code scanning (`workflow_call`). |
 | `.github/workflows/test.yml` | This repo's own CI — runs `tests/`. |
 | `scripts/check_master_pin.py` | Lint: fails on any consumer `uses:` of this repo at a ref other than `@master`. See below. |
 
@@ -412,9 +412,9 @@ then the job logs a 404 warning and does nothing.
 ## `security-scan-reusable.yml`
 
 Free SAST + SCA + secrets scanning as a no-cost alternative to Veracode:
-three independent jobs (Semgrep, Trivy, Gitleaks), each uploading its own
+four independent jobs (Semgrep, Trivy, Gitleaks, TruffleHog), each uploading its own
 SARIF under its own category. **Report-only** — every scan step is
-`continue-on-error` and the gitleaks run swallows its own exit 1, so a finding
+`continue-on-error` and the gitleaks and trufflehog runs swallow their own exit codes, so a finding
 never fails the build. It is not a merge gate and must not become one without
 a deliberate decision: a repo-wide gate that reddens 61 repos at once is the
 failure mode `app-release.yml` already taught this estate.
