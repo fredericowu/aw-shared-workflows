@@ -52,7 +52,7 @@ import pytest
 WORKFLOW = (Path(__file__).resolve().parents[1]
             / ".github" / "workflows" / "security-scan-reusable.yml")
 
-JOBS = ("semgrep", "trivy", "gitleaks")
+JOBS = ("semgrep", "trivy", "gitleaks", "trufflehog")
 
 
 # --------------------------------------------------------------------------
@@ -304,14 +304,14 @@ def test_only_the_gitleaks_job_needs_full_history():
 # --------------------------------------------------------------------------
 
 
-def test_the_three_sarif_categories_are_exactly_the_three_scanners():
+def test_the_sarif_categories_are_exactly_the_four_scanners():
     """A category is the identity of a finding stream in GitHub's code
     scanning UI. Renaming one does not fail anything — it silently starts a
     second history and orphans the first, so a repo looks like it has new
     findings and no old ones."""
     categories = re.findall(r"^\s*category:\s*(\S+)\s*$",
                             WORKFLOW.read_text(), re.MULTILINE)
-    assert categories == ["semgrep", "trivy", "gitleaks"], (
+    assert categories == ["semgrep", "trivy", "gitleaks", "trufflehog"], (
         f"expected one category per job, in job order, got {categories}"
     )
 
@@ -333,7 +333,7 @@ def test_the_sarif_upload_steps_run_even_when_the_scan_failed():
     uploads nothing and reports nothing."""
     text = WORKFLOW.read_text()
     uploads = [m.start() for m in re.finditer(r"- name: Upload SARIF", text)]
-    assert len(uploads) == 3, f"expected 3 upload steps, found {len(uploads)}"
+    assert len(uploads) == 4, f"expected 4 upload steps, found {len(uploads)}"
     for pos in uploads:
         step = text[pos:text.index("uses:", pos)]
         assert "if: always() && inputs.sarif_upload" in step, (
@@ -347,7 +347,7 @@ def test_the_sarif_artifact_steps_run_unconditionally():
     nor skipped when a scan step went red."""
     text = WORKFLOW.read_text()
     steps = [m.start() for m in re.finditer(r"- name: Retain SARIF artifact", text)]
-    assert len(steps) == 3, f"expected 3 artifact steps, found {len(steps)}"
+    assert len(steps) == 4, f"expected 4 artifact steps, found {len(steps)}"
     for pos in steps:
         step = text[pos:text.index("uses:", pos)]
         assert "if: always()" in step
@@ -422,7 +422,7 @@ def test_every_job_derives_its_runner_from_the_input():
     forever while the others ran — the worst version of the bug, because the
     workflow looks half-healthy."""
     runs_on = re.findall(r"^\s+runs-on:\s*(.+?)\s*$", WORKFLOW.read_text(), re.MULTILINE)
-    assert len(runs_on) == 3, f"expected one runs-on per job, found {runs_on}"
+    assert len(runs_on) == 4, f"expected one runs-on per job, found {runs_on}"
     assert set(runs_on) == {"${{ fromJSON(inputs.runs_on) }}"}, (
         f"every job must derive runs-on from the input, got {runs_on}"
     )
@@ -605,3 +605,108 @@ def test_each_action_version_comment_survives_its_pin():
             assert re.search(r"#\s*v\d", line), (
                 f"pinned action line has no version comment: {line.strip()!r}"
             )
+
+
+# --------------------------------------------------------------------------
+# TruffleHog: installer arch, report-only, history, JSON -> SARIF conversion
+# --------------------------------------------------------------------------
+
+
+def _run_th_installer(tmp_path: Path, arch: str) -> str:
+    script = _step_run_body("Install TruffleHog")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    url_log = tmp_path / "curl_url"
+    (bin_dir / "uname").write_text(f'#!/bin/sh\necho "{arch}"\n')
+    (bin_dir / "curl").write_text(
+        f'#!/bin/sh\nfor a in "$@"; do echo "$a" >> "{url_log}"; done\n'
+    )
+    (bin_dir / "tar").write_text("#!/bin/sh\ncat > /dev/null\nexit 0\n")
+    for shim in ("uname", "curl", "tar"):
+        (bin_dir / shim).chmod(0o755)
+    path = tmp_path / "install.sh"
+    path.write_text(script)
+    proc = subprocess.run(
+        ["bash", str(path)], capture_output=True, text=True, cwd=tmp_path,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    urls = [a for a in url_log.read_text().splitlines() if a.startswith("https://")]
+    assert len(urls) == 1, urls
+    return urls[0]
+
+
+@pytest.mark.parametrize("arch, asset", [("x86_64", "amd64"), ("aarch64", "arm64")])
+def test_the_trufflehog_installer_maps_uname_to_the_published_asset_arch(
+    tmp_path, arch, asset
+):
+    url = _run_th_installer(tmp_path, arch)
+    assert url.endswith(f"_linux_{asset}.tar.gz"), url
+    assert f"linux_{arch}.tar.gz" not in url
+
+
+def test_the_trufflehog_version_is_pinned_and_consistent():
+    script = _step_run_body("Install TruffleHog")
+    versions = set(re.findall(r"trufflehog[_/]v?(\d+\.\d+\.\d+)", script))
+    assert versions == {"3.100.1"}, versions
+    assert "releases/download/v3.100.1/" in script
+
+
+def test_the_trufflehog_run_line_swallows_its_own_exit_code():
+    run = _step_run_command("Run TruffleHog (secrets in git history)")
+    assert "trufflehog git" in run, run
+    assert run.rstrip().endswith("|| true"), run
+    assert "--json" in run
+
+
+def test_the_trufflehog_checkout_fetches_full_history():
+    block = _job_block("trufflehog")
+    assert re.search(r"fetch-depth:\s*0\b", block), (
+        "the trufflehog job's checkout must set fetch-depth: 0"
+    )
+
+
+def test_the_raw_trufflehog_json_is_never_uploaded():
+    """The JSON-lines file holds plaintext secrets (`Raw`); only the redacted
+    SARIF may leave the runner."""
+    block = _job_block("trufflehog")
+    assert "trufflehog.jsonl" not in re.sub(
+        r"run: \|.*?(?=\n      - )", "", block, flags=re.S
+    ).split("path:")[-1]
+    assert "path: trufflehog.sarif" in block
+    assert "sarif_file: trufflehog.sarif" in block
+
+
+def _convert(tmp_path: Path, lines: list[str] | None) -> dict:
+    import json
+
+    if lines is not None:
+        (tmp_path / "trufflehog.jsonl").write_text("\n".join(lines) + "\n")
+    script = _step_run_body("Convert TruffleHog JSON to SARIF")
+    proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                          cwd=tmp_path)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (tmp_path / "trufflehog.jsonl").exists(), "raw JSON left behind"
+    return json.loads((tmp_path / "trufflehog.sarif").read_text())
+
+
+def test_the_conversion_emits_redacted_sarif(tmp_path):
+    import json
+
+    finding = {
+        "DetectorName": "AWS", "Verified": True, "Raw": "AKIA-PLAINTEXT-SECRET",
+        "SourceMetadata": {"Data": {"Git": {"commit": "abc123", "file": "a/b.py", "line": 7}}},
+    }
+    unverified = {"DetectorName": "Slack", "Verified": False,
+                  "SourceMetadata": {"Data": {"Git": {"commit": "def", "file": "c.txt"}}}}
+    sarif = _convert(tmp_path, [json.dumps(finding), "not json", json.dumps(unverified)])
+    assert sarif["version"] == "2.1.0"
+    results = sarif["runs"][0]["results"]
+    assert [(r["ruleId"], r["level"]) for r in results] == [("AWS", "error"), ("Slack", "warning")]
+    assert results[0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 7
+    assert results[1]["locations"][0]["physicalLocation"]["region"]["startLine"] == 1
+    assert "AKIA-PLAINTEXT-SECRET" not in (tmp_path / "trufflehog.sarif").read_text()
+
+
+def test_the_conversion_yields_valid_empty_sarif_without_findings_or_input(tmp_path):
+    assert _convert(tmp_path, None)["runs"][0]["results"] == []
