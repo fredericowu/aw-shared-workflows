@@ -652,11 +652,20 @@ def test_the_trufflehog_version_is_pinned_and_consistent():
     assert "releases/download/v3.100.1/" in script
 
 
-def test_the_trufflehog_run_line_swallows_its_own_exit_code():
+def test_a_failed_trufflehog_scan_is_red_and_publishes_nothing():
+    """The exit code must NOT be masked: trufflehog exits 0 on findings, so a
+    non-zero exit means the scan broke, and an empty JSONL would otherwise
+    convert to a clean-looking zero-finding SARIF."""
     run = _step_run_command("Run TruffleHog (secrets in git history)")
-    assert "trufflehog git" in run, run
-    assert run.rstrip().endswith("|| true"), run
-    assert "--json" in run
+    assert "trufflehog git" in run and "--json" in run, run
+    assert "|| true" not in run, run
+    block = _job_block("trufflehog")
+    step = block[block.index("- name: Run TruffleHog"):block.index("- name: Convert")]
+    assert "continue-on-error: true" in step and "id: th_scan" in step
+    for name in ("Convert TruffleHog JSON to SARIF", "Upload SARIF"):
+        s = block[block.index(f"- name: {name}"):]
+        s = s[:s.find("\n      - name: ", 1) if "\n      - name: " in s[1:] else len(s)]
+        assert "steps.th_scan.outcome == 'success'" in s, f"{name} not gated on scan success"
 
 
 def test_the_trufflehog_checkout_fetches_full_history():

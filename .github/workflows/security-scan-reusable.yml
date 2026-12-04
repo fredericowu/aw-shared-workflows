@@ -358,12 +358,19 @@ jobs:
           curl -sSfL "https://github.com/trufflesecurity/trufflehog/releases/download/v3.100.1/trufflehog_3.100.1_linux_${TH_ARCH}.tar.gz" \
             | tar -xz trufflehog
       - name: Run TruffleHog (secrets in git history)
+        id: th_scan
         # Reports all findings (verified and unverified); see the header.
-        # Report-only: swallow the exit code. Results go to a JSON-lines file
-        # that is converted below and never uploaded as-is (it holds secrets).
-        run: ./trufflehog git file://. --json --no-update > trufflehog.jsonl || true
+        # Report-only via `continue-on-error`, NOT `|| true`: trufflehog exits
+        # 0 on findings (no `--fail`) and non-zero only when the scan itself
+        # broke (e.g. clone failure). Masking that would leave an empty JSONL
+        # that converts to a zero-finding SARIF, indistinguishable from a
+        # clean scan. A failed scan stays a red step and publishes nothing.
+        # Results go to a JSON-lines file that is converted below and never
+        # uploaded as-is (it holds secrets).
+        continue-on-error: true
+        run: ./trufflehog git file://. --json --no-update > trufflehog.jsonl
       - name: Convert TruffleHog JSON to SARIF
-        if: always()
+        if: always() && steps.th_scan.outcome == 'success'
         run: |
           python3 - <<'PY'
           import json
@@ -407,7 +414,7 @@ jobs:
           PY
           rm -f trufflehog.jsonl
       - name: Upload SARIF
-        if: always() && inputs.sarif_upload
+        if: always() && inputs.sarif_upload && steps.th_scan.outcome == 'success'
         uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4
         with:
           sarif_file: trufflehog.sarif
