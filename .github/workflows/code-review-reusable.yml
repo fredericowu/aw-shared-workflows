@@ -1720,7 +1720,8 @@ jobs:
               labels = [x for x in lr.stdout.split("\n") if x]
               run_label = next((x for x in labels if x.startswith("aw-run:")), "")
               hints = _link_hints(REPO, PR, labels)
-              if (not run_label and not any(x.startswith("aw-card:") for x in labels)
+              if (not run_label and not hints.get("card_id")
+                      and not any(x.startswith("aw-card:") for x in labels)
                       and not re.match(r"devteam/[0-9a-f]{8}-", hints["head_ref"])):
                   print("skip wake: not an agent PR (no aw-run:/aw-card: label, "
                         "no devteam/<card8>-* branch), opener unknown")
@@ -1993,6 +1994,7 @@ jobs:
                   _run_label = next((x for x in _labels if x.startswith("aw-run:")), "")
                   payload["labels"] = _labels
                   payload["run_id"] = _run_label[len("aw-run:"):]
+                  payload.pop("card_id", None)
                   payload.update(_link_hints(os.environ["REPO"], os.environ["PR_NUMBER"], _labels))
                   continue
               break
@@ -2157,6 +2159,11 @@ jobs:
                   print(f"::warning::PR body Card: lookup failed: {exc!r}")
                   return ""
 
+          # An AW-Card trailer counts even on a commit with no AW-Run-Id.
+          trailer_card = next(
+              (c for c in (first_match(CARD_RE, (cm.get("commit") or {}).get("message") or "")
+                           for cm in reversed(commits)) if c), "")
+
           found = None
           for commit in reversed(commits):
               message = (commit.get("commit") or {}).get("message") or ""
@@ -2176,7 +2183,7 @@ jobs:
               print(f"::warning::no commit on PR #{PR_NUMBER} carries a well-formed "
                     f"AW-Run-Id trailer ({len(commits)} commit(s) checked). Skipping "
                     f"provenance metadata without blocking.")
-              fallback = body_card()
+              fallback = trailer_card or body_card()
               if fallback:
                   print(f"card from the PR body Card: line: {fallback}")
                   with open(os.environ["GITHUB_OUTPUT"], "a") as gh_out:
@@ -2185,7 +2192,7 @@ jobs:
               sys.exit(0)
 
           if not found["card_id"]:
-              found["card_id"] = body_card()
+              found["card_id"] = trailer_card or body_card()
 
           print(f"provenance OK: AW-Run-Id {found['run_id']} on {found['commit_sha']} "
                 f"(session={found['session_id'] or '-'} card={found['card_id'] or '-'})")
@@ -2759,10 +2766,9 @@ jobs:
           if pending:
               neutral("not merging yet — still running: "
                       + ", ".join(r["name"] for r in pending)
-                      + ". The merge is re-attempted only by a `workflow_run` event "
-                      "from the workflow(s) above, so the caller's `workflow_run` "
-                      "`workflows:` list must include each of them; one not listed "
-                      "there never re-triggers this merge.")
+                      + ". For a completion to re-attempt the merge, the caller's "
+                      "`workflow_run.workflows` list must include the workflow "
+                      "that produces the pending check.")
 
           missing = REQUIRED - passed
           if missing:
@@ -2961,7 +2967,8 @@ jobs:
               labels = [x for x in r.stdout.split("\n") if x]
               run_label = next((x for x in labels if x.startswith("aw-run:")), "")
               hints = _link_hints(REPO, pr, labels)
-              if (not run_label and not any(x.startswith("aw-card:") for x in labels)
+              if (not run_label and not hints.get("card_id")
+                      and not any(x.startswith("aw-card:") for x in labels)
                       and not re.match(r"devteam/[0-9a-f]{8}-", hints["head_ref"])):
                   print("skip: not an agent PR (no aw-run:/aw-card: label, "
                         "no devteam/<card8>-* branch), opener unknown")

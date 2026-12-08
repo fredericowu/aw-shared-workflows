@@ -1195,6 +1195,29 @@ def test_a_trailer_without_a_card_falls_back_to_the_body_card(
     assert outputs["run_id"] == REAL_RUN_ID and outputs["card_id"] == CARD_DASHED
 
 
+def test_a_card_trailer_without_a_run_id_beats_the_body_card(
+    provenance_script, provenance_gh, tmp_path
+):
+    other = "11111111-2222-3333-4444-555555555555"
+    proc, outputs, _ = _run_provenance(
+        provenance_script, provenance_gh, tmp_path,
+        commits=[_commit(f"x\n\nAW-Card: {CARD_DASHED}\n")],
+        pr_body=f"Card: {other}",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert outputs["card_id"] == CARD_DASHED
+
+
+def test_a_body_card_alone_passes_both_wake_guards():
+    text = WORKFLOW.read_text()
+    assert text.count('not hints.get("card_id")') == 2
+
+
+def test_a_retry_drops_a_card_id_that_is_no_longer_hinted():
+    text = WORKFLOW.read_text()
+    assert 'payload.pop("card_id", None)' in text
+
+
 def test_the_label_step_also_runs_for_a_card_only_pr():
     text = WORKFLOW.read_text()
     anchor = text.index("- name: Apply provenance labels")
