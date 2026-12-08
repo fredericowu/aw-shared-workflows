@@ -1027,6 +1027,8 @@ def provenance_gh(tmp_path_factory) -> Path:
         "        emit('commits.json')\n"
         "    if '/statuses/' in path:\n"
         "        sys.exit(0)\n"
+        "    if '/pulls/' in path:\n"
+        "        emit('pr.json')\n"
         "print('gh: unexpected call ' + repr(args), file=sys.stderr)\n"
         "sys.exit(1)\n"
     )
@@ -1043,7 +1045,7 @@ def _commit(message, sha="deadbee"):
 
 def _run_provenance(
     provenance_script, provenance_gh, tmp_path, *, labels=None, commits=None,
-    label_pages=None,
+    label_pages=None, pr_body=None,
 ):
     d = tmp_path / "ghfix"
     d.mkdir(exist_ok=True)
@@ -1056,6 +1058,10 @@ def _run_provenance(
     else:
         (d / "labels.json").write_text(json.dumps(labels if labels is not None else []))
     (d / "commits.json").write_text(json.dumps(commits if commits is not None else []))
+    if pr_body is not None:
+        (d / "pr.json").write_text(json.dumps({"body": pr_body}))
+    elif (d / "pr.json").exists():
+        (d / "pr.json").unlink()
     out = tmp_path / "gh_output"
     out.write_text("")
     env = {
@@ -1109,6 +1115,155 @@ def test_no_trailer_on_any_commit_warns_without_blocking(
     assert "::warning::no commit on PR" in proc.stdout
     assert "run_id" not in outputs
     assert "devteam/provenance" in calls and "state=success" in calls
+
+
+CARD_DASHED = "4305bf3b-9510-81e4-ae69-ed659644e281"
+
+
+def test_a_body_card_line_is_the_fallback_when_there_is_no_trailer(
+    provenance_script, provenance_gh, tmp_path
+):
+    proc, outputs, calls = _run_provenance(
+        provenance_script, provenance_gh, tmp_path,
+        commits=[_commit("no trailer")],
+        pr_body=f"Implements it.\n\nCard: {CARD_DASHED}\n",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert outputs["card_id"] == CARD_DASHED
+    assert "run_id" not in outputs
+    assert "devteam/provenance" in calls and "state=success" in calls
+
+
+def test_a_bare_32_hex_body_card_is_accepted(provenance_script, provenance_gh, tmp_path):
+    proc, outputs, _ = _run_provenance(
+        provenance_script, provenance_gh, tmp_path,
+        commits=[_commit("no trailer")],
+        pr_body=f"Card: {CARD_DASHED.replace('-', '')}",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert outputs["card_id"] == CARD_DASHED.replace("-", "")
+
+
+@pytest.mark.parametrize("body", [
+    "Card: not-a-uuid",
+    "Card: 4305bf3b-9510-81e4-ae69-ed659644e28",     # one char short
+    "Card: 4305bf3b-9510-81e4-ae69-ed659644e281 extra",
+    "see Card: 4305bf3b-9510-81e4-ae69-ed659644e281",
+    "",
+])
+def test_a_malformed_body_card_is_ignored_without_failing(
+    provenance_script, provenance_gh, tmp_path, body
+):
+    proc, outputs, calls = _run_provenance(
+        provenance_script, provenance_gh, tmp_path,
+        commits=[_commit("no trailer")], pr_body=body,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "card_id" not in outputs
+    assert "state=success" in calls
+
+
+def test_an_unreadable_pr_body_does_not_fail_provenance(
+    provenance_script, provenance_gh, tmp_path
+):
+    proc, outputs, calls = _run_provenance(
+        provenance_script, provenance_gh, tmp_path, commits=[_commit("no trailer")],
+    )  # no pr.json fixture: the fake gh exits 1 on the body read
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "card_id" not in outputs and "state=success" in calls
+
+
+def test_the_trailer_card_wins_over_the_body_card(
+    provenance_script, provenance_gh, tmp_path
+):
+    proc, outputs, _ = _run_provenance(
+        provenance_script, provenance_gh, tmp_path,
+        commits=[_commit(f"x\n\nAW-Run-Id: {REAL_RUN_ID}\nAW-Card: card-1\n")],
+        pr_body=f"Card: {CARD_DASHED}",
+    )
+    assert outputs["card_id"] == "card-1"
+
+
+def test_a_trailer_without_a_card_falls_back_to_the_body_card(
+    provenance_script, provenance_gh, tmp_path
+):
+    proc, outputs, _ = _run_provenance(
+        provenance_script, provenance_gh, tmp_path,
+        commits=[_commit(f"x\n\nAW-Run-Id: {REAL_RUN_ID}\n")],
+        pr_body=f"Card: {CARD_DASHED}",
+    )
+    assert outputs["run_id"] == REAL_RUN_ID and outputs["card_id"] == CARD_DASHED
+
+
+def test_a_card_trailer_without_a_run_id_beats_the_body_card(
+    provenance_script, provenance_gh, tmp_path
+):
+    other = "11111111-2222-3333-4444-555555555555"
+    proc, outputs, _ = _run_provenance(
+        provenance_script, provenance_gh, tmp_path,
+        commits=[_commit(f"x\n\nAW-Card: {CARD_DASHED}\n")],
+        pr_body=f"Card: {other}",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert outputs["card_id"] == CARD_DASHED
+
+
+def test_a_body_card_alone_passes_both_wake_guards():
+    text = WORKFLOW.read_text()
+    assert text.count('not hints.get("card_id")') == 2
+
+
+def test_a_retry_drops_a_card_id_that_is_no_longer_hinted():
+    text = WORKFLOW.read_text()
+    assert 'payload.pop("card_id", None)' in text
+
+
+def test_the_label_step_also_runs_for_a_card_only_pr():
+    text = WORKFLOW.read_text()
+    anchor = text.index("- name: Apply provenance labels")
+    cond = text[anchor:anchor + 600]
+    assert "steps.provenance.outputs.card_id != ''" in cond
+
+
+# --- link hints on the platform payloads ---------------------------------
+
+
+def _link_hints_fn():
+    text = WORKFLOW.read_text()
+    start = text.index("def _link_hints(")
+    end = text.index("    return out\n", start) + len("    return out\n")
+    ns: dict = {}
+    exec("import json, subprocess\n" + _dedent_block(text[start:end]), ns)
+    return ns["_link_hints"]
+
+
+def _fake_pr_view(monkeypatch, tmp_path, payload):
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/bash\ncat <<'EOF'\n" + json.dumps(payload) + "\nEOF\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_link_hints_carry_head_ref_and_label_card(monkeypatch, tmp_path):
+    _fake_pr_view(monkeypatch, tmp_path, {"headRefName": "devteam/4305bf3b-x", "body": ""})
+    got = _link_hints_fn()("o/r", 7, [f"aw-card:{CARD_DASHED.replace('-', '')}"])
+    assert got == {"head_ref": "devteam/4305bf3b-x", "card_id": CARD_DASHED}
+
+
+def test_link_hints_fall_back_to_the_body_card_and_omit_when_absent(monkeypatch, tmp_path):
+    _fake_pr_view(monkeypatch, tmp_path,
+                  {"headRefName": "feat/x", "body": f"hi\nCard: {CARD_DASHED}\n"})
+    assert _link_hints_fn()("o/r", 7, [])["card_id"] == CARD_DASHED
+    _fake_pr_view(monkeypatch, tmp_path, {"headRefName": "feat/x", "body": "Card: nope"})
+    assert _link_hints_fn()("o/r", 7, []) == {"head_ref": "feat/x"}
+
+
+def test_every_platform_payload_site_sends_the_link_hints():
+    text = WORKFLOW.read_text()
+    assert text.count("**_link_hints(") + text.count("payload.update(_link_hints(") >= 4
+    assert text.count("**hints,") + text.count("**hints\n") >= 2
+    # the two "not an agent PR" guards accept a devteam/<card8>-* branch
+    assert text.count('re.match(r"devteam/[0-9a-f]{8}-"') == 2
 
 
 def test_a_malformed_run_id_does_not_count(provenance_script, provenance_gh, tmp_path):
