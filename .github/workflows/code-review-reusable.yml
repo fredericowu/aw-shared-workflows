@@ -889,11 +889,37 @@ jobs:
               except Exception:
                   return []
 
+          def _link_hints(repo, pr, labels):
+              """Additive fields that let the platform link a PR to its card when the
+              aw-run label is absent: `head_ref` (the PR head branch) and `card_id`
+              (aw-card label, else a body `Card:` line, else omitted)."""
+              import re as _re
+              head_ref, body = "", ""
+              try:
+                  r = subprocess.run(["gh", "pr", "view", str(pr), "--repo", repo, "--json",
+                                      "headRefName,body"], capture_output=True, text=True, timeout=30)
+                  if r.returncode == 0:
+                      d = json.loads(r.stdout or "{}")
+                      head_ref, body = d.get("headRefName") or "", d.get("body") or ""
+              except Exception:
+                  pass
+              card = next((x[len("aw-card:"):] for x in labels if x.startswith("aw-card:")), "")
+              if not card:
+                  m = _re.search(r"^Card:\s*([0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?"
+                                 r"[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})\s*$", body, _re.MULTILINE)
+                  card = m.group(1) if m else ""
+              card = card.replace("-", "").lower()
+              out = {"head_ref": head_ref}
+              if _re.fullmatch(r"[0-9a-f]{32}", card):
+                  out["card_id"] = f"{card[:8]}-{card[8:12]}-{card[12:16]}-{card[16:20]}-{card[20:]}"
+              return out
+
           _labels = _pr_labels()
           _run_label = next((x for x in _labels if x.startswith("aw-run:")), "")
           payload = {
               "labels": _labels,
               "run_id": _run_label[len("aw-run:"):],
+              **_link_hints(os.environ["REPO"], os.environ["PR_NUMBER"], _labels),
               "v": 1, "event": "escalate", "repo": os.environ["REPO"],
               "pr_number": int(os.environ["PR_NUMBER"]),
               "pr_url": os.environ["PR_URL"], "head_sha": os.environ["HEAD_SHA"],
@@ -1604,7 +1630,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
           python3 <<'PYEOF'
-          import hashlib, hmac, json, os, subprocess, sys, time
+          import hashlib, hmac, json, os, re, subprocess, sys, time
 
           REPO, PR, SHA = os.environ["REPO"], os.environ["PR_NUMBER"], os.environ["HEAD_SHA"]
           RUN_URL = os.environ["RUN_URL"]
@@ -1612,6 +1638,31 @@ jobs:
 
           def warn(msg):
               print(f"::warning::review-error-wake: {msg}")
+
+          def _link_hints(repo, pr, labels):
+              """Additive fields that let the platform link a PR to its card when the
+              aw-run label is absent: `head_ref` (the PR head branch) and `card_id`
+              (aw-card label, else a body `Card:` line, else omitted)."""
+              import re as _re
+              head_ref, body = "", ""
+              try:
+                  r = subprocess.run(["gh", "pr", "view", str(pr), "--repo", repo, "--json",
+                                      "headRefName,body"], capture_output=True, text=True, timeout=30)
+                  if r.returncode == 0:
+                      d = json.loads(r.stdout or "{}")
+                      head_ref, body = d.get("headRefName") or "", d.get("body") or ""
+              except Exception:
+                  pass
+              card = next((x[len("aw-card:"):] for x in labels if x.startswith("aw-card:")), "")
+              if not card:
+                  m = _re.search(r"^Card:\s*([0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?"
+                                 r"[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})\s*$", body, _re.MULTILINE)
+                  card = m.group(1) if m else ""
+              card = card.replace("-", "").lower()
+              out = {"head_ref": head_ref}
+              if _re.fullmatch(r"[0-9a-f]{32}", card):
+                  out["card_id"] = f"{card[:8]}-{card[8:12]}-{card[12:16]}-{card[16:20]}-{card[20:]}"
+              return out
 
           def gh(*args):
               try:
@@ -1668,8 +1719,11 @@ jobs:
                   return
               labels = [x for x in lr.stdout.split("\n") if x]
               run_label = next((x for x in labels if x.startswith("aw-run:")), "")
-              if not run_label and not any(x.startswith("aw-card:") for x in labels):
-                  print("skip wake: not an agent PR (no aw-run:/aw-card: label), opener unknown")
+              hints = _link_hints(REPO, PR, labels)
+              if (not run_label and not any(x.startswith("aw-card:") for x in labels)
+                      and not re.match(r"devteam/[0-9a-f]{8}-", hints["head_ref"])):
+                  print("skip wake: not an agent PR (no aw-run:/aw-card: label, "
+                        "no devteam/<card8>-* branch), opener unknown")
                   return
               vr = gh("pr", "view", PR, "--repo", REPO, "--json",
                       "state,mergeable,mergeStateStatus,isDraft,statusCheckRollup,headRefOid,url")
@@ -1690,7 +1744,7 @@ jobs:
                   "repo": REPO, "pr_number": int(PR),
                   "pr_url": view.get("url") or f"https://github.com/{REPO}/pull/{PR}",
                   "head_sha": SHA, "labels": labels,
-                  "run_id": run_label[len("aw-run:"):],
+                  "run_id": run_label[len("aw-run:"):], **hints,
                   "view": view, "needs_human_actor": None, "dry_run": False,
                   "review_error": {"text": text, "run_url": RUN_URL},
               }
@@ -1838,6 +1892,31 @@ jobs:
               except Exception:
                   return []
 
+          def _link_hints(repo, pr, labels):
+              """Additive fields that let the platform link a PR to its card when the
+              aw-run label is absent: `head_ref` (the PR head branch) and `card_id`
+              (aw-card label, else a body `Card:` line, else omitted)."""
+              import re as _re
+              head_ref, body = "", ""
+              try:
+                  r = subprocess.run(["gh", "pr", "view", str(pr), "--repo", repo, "--json",
+                                      "headRefName,body"], capture_output=True, text=True, timeout=30)
+                  if r.returncode == 0:
+                      d = json.loads(r.stdout or "{}")
+                      head_ref, body = d.get("headRefName") or "", d.get("body") or ""
+              except Exception:
+                  pass
+              card = next((x[len("aw-card:"):] for x in labels if x.startswith("aw-card:")), "")
+              if not card:
+                  m = _re.search(r"^Card:\s*([0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?"
+                                 r"[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})\s*$", body, _re.MULTILINE)
+                  card = m.group(1) if m else ""
+              card = card.replace("-", "").lower()
+              out = {"head_ref": head_ref}
+              if _re.fullmatch(r"[0-9a-f]{32}", card):
+                  out["card_id"] = f"{card[:8]}-{card[8:12]}-{card[12:16]}-{card[16:20]}-{card[20:]}"
+              return out
+
           # Bounded retry on an unresolved link: `provenance-gate` is ordered
           # before this job, but a label write can still lag. 4 reads, 10s
           # apart (<= 30s). A PR that never gets an aw-run label (human PR)
@@ -1855,6 +1934,7 @@ jobs:
           payload = {
               "labels": _labels,
               "run_id": _run_label[len("aw-run:"):],
+              **_link_hints(os.environ["REPO"], os.environ["PR_NUMBER"], _labels),
               "v": 1,
               "event": event,
               "repo": os.environ["REPO"],
@@ -1913,6 +1993,7 @@ jobs:
                   _run_label = next((x for x in _labels if x.startswith("aw-run:")), "")
                   payload["labels"] = _labels
                   payload["run_id"] = _run_label[len("aw-run:"):]
+                  payload.update(_link_hints(os.environ["REPO"], os.environ["PR_NUMBER"], _labels))
                   continue
               break
           if not code.startswith("2"):
@@ -2057,6 +2138,25 @@ jobs:
           # Newest commit first: the provenance footer should reflect this
           # PR's most recent work, so a later push's trailer wins over an
           # earlier one even if both happen to carry one.
+          # Fallback card source: a `Card: <uuid>` line in the PR body (dashed or
+          # bare 32-hex only). The AW-Card trailer keeps precedence.
+          BODY_CARD_RE = re.compile(
+              r"^Card:\s*([0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?"
+              r"[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})\s*$", re.MULTILINE)
+
+          def body_card():
+              # Best effort: an unreadable body must not fail provenance.
+              try:
+                  out = subprocess.run(["gh", "api", f"repos/{REPO}/pulls/{PR_NUMBER}"],
+                                       capture_output=True, text=True, timeout=60)
+                  if out.returncode != 0:
+                      print(f"::warning::could not read the PR body for a Card: line: {out.stderr[:200]}")
+                      return ""
+                  return first_match(BODY_CARD_RE, (json.loads(out.stdout or "{}").get("body")) or "") or ""
+              except Exception as exc:
+                  print(f"::warning::PR body Card: lookup failed: {exc!r}")
+                  return ""
+
           found = None
           for commit in reversed(commits):
               message = (commit.get("commit") or {}).get("message") or ""
@@ -2076,8 +2176,16 @@ jobs:
               print(f"::warning::no commit on PR #{PR_NUMBER} carries a well-formed "
                     f"AW-Run-Id trailer ({len(commits)} commit(s) checked). Skipping "
                     f"provenance metadata without blocking.")
+              fallback = body_card()
+              if fallback:
+                  print(f"card from the PR body Card: line: {fallback}")
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as gh_out:
+                      gh_out.write(f"card_id={fallback}\n")
               publish_cleared("no AW-Run-Id trailer found (warning)")
               sys.exit(0)
+
+          if not found["card_id"]:
+              found["card_id"] = body_card()
 
           print(f"provenance OK: AW-Run-Id {found['run_id']} on {found['commit_sha']} "
                 f"(session={found['session_id'] or '-'} card={found['card_id'] or '-'})")
@@ -2164,7 +2272,7 @@ jobs:
       - name: Apply provenance labels
         # `!cancelled()`: a failed footer PATCH above must not skip the labels
         # the review's findings event depends on.
-        if: ${{ !cancelled() && steps.provenance.outputs.run_id != '' }}
+        if: ${{ !cancelled() && (steps.provenance.outputs.run_id != '' || steps.provenance.outputs.card_id != '') }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -2651,7 +2759,10 @@ jobs:
           if pending:
               neutral("not merging yet — still running: "
                       + ", ".join(r["name"] for r in pending)
-                      + ". The CI-completion event will re-attempt this.")
+                      + ". The merge is re-attempted only by a `workflow_run` event "
+                      "from the workflow(s) above, so the caller's `workflow_run` "
+                      "`workflows:` list must include each of them; one not listed "
+                      "there never re-triggers this merge.")
 
           missing = REQUIRED - passed
           if missing:
@@ -2795,6 +2906,31 @@ jobs:
               except subprocess.TimeoutExpired:
                   return None
 
+          def _link_hints(repo, pr, labels):
+              """Additive fields that let the platform link a PR to its card when the
+              aw-run label is absent: `head_ref` (the PR head branch) and `card_id`
+              (aw-card label, else a body `Card:` line, else omitted)."""
+              import re as _re
+              head_ref, body = "", ""
+              try:
+                  r = subprocess.run(["gh", "pr", "view", str(pr), "--repo", repo, "--json",
+                                      "headRefName,body"], capture_output=True, text=True, timeout=30)
+                  if r.returncode == 0:
+                      d = json.loads(r.stdout or "{}")
+                      head_ref, body = d.get("headRefName") or "", d.get("body") or ""
+              except Exception:
+                  pass
+              card = next((x[len("aw-card:"):] for x in labels if x.startswith("aw-card:")), "")
+              if not card:
+                  m = _re.search(r"^Card:\s*([0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?"
+                                 r"[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})\s*$", body, _re.MULTILINE)
+                  card = m.group(1) if m else ""
+              card = card.replace("-", "").lower()
+              out = {"head_ref": head_ref}
+              if _re.fullmatch(r"[0-9a-f]{32}", card):
+                  out["card_id"] = f"{card[:8]}-{card[8:12]}-{card[12:16]}-{card[16:20]}-{card[20:]}"
+              return out
+
           def gh_json(*args):
               r = gh(*args)
               if r is None or r.returncode != 0:
@@ -2824,8 +2960,11 @@ jobs:
                   return
               labels = [x for x in r.stdout.split("\n") if x]
               run_label = next((x for x in labels if x.startswith("aw-run:")), "")
-              if not run_label and not any(x.startswith("aw-card:") for x in labels):
-                  print("skip: not an agent PR (no aw-run:/aw-card: label), opener unknown")
+              hints = _link_hints(REPO, pr, labels)
+              if (not run_label and not any(x.startswith("aw-card:") for x in labels)
+                      and not re.match(r"devteam/[0-9a-f]{8}-", hints["head_ref"])):
+                  print("skip: not an agent PR (no aw-run:/aw-card: label, "
+                        "no devteam/<card8>-* branch), opener unknown")
                   return
 
               # `gh pr checks` exits non-zero (8) when any check is failing,
@@ -2879,6 +3018,7 @@ jobs:
                   "head_sha": SHA,
                   "labels": labels,
                   "run_id": run_label[len("aw-run:"):],
+                  **hints,
                   "view": view,
                   "needs_human_actor": None,
                   "dry_run": False,
@@ -3039,6 +3179,31 @@ jobs:
               except Exception:
                   return []
 
+          def _link_hints(repo, pr, labels):
+              """Additive fields that let the platform link a PR to its card when the
+              aw-run label is absent: `head_ref` (the PR head branch) and `card_id`
+              (aw-card label, else a body `Card:` line, else omitted)."""
+              import re as _re
+              head_ref, body = "", ""
+              try:
+                  r = subprocess.run(["gh", "pr", "view", str(pr), "--repo", repo, "--json",
+                                      "headRefName,body"], capture_output=True, text=True, timeout=30)
+                  if r.returncode == 0:
+                      d = json.loads(r.stdout or "{}")
+                      head_ref, body = d.get("headRefName") or "", d.get("body") or ""
+              except Exception:
+                  pass
+              card = next((x[len("aw-card:"):] for x in labels if x.startswith("aw-card:")), "")
+              if not card:
+                  m = _re.search(r"^Card:\s*([0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?"
+                                 r"[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})\s*$", body, _re.MULTILINE)
+                  card = m.group(1) if m else ""
+              card = card.replace("-", "").lower()
+              out = {"head_ref": head_ref}
+              if _re.fullmatch(r"[0-9a-f]{32}", card):
+                  out["card_id"] = f"{card[:8]}-{card[8:12]}-{card[12:16]}-{card[16:20]}-{card[20:]}"
+              return out
+
           event_path = os.path.join(TMP, "devteam_event.json")
           response_path = os.path.join(TMP, "devteam_event_response.json")
 
@@ -3077,6 +3242,7 @@ jobs:
               return {
                   "labels": _labels,
                   "run_id": _run_label[len("aw-run:"):],
+                  **_link_hints(os.environ["REPO"], os.environ["PR_NUMBER"], _labels),
                   "v": 1,
                   "event": "merged",
                   "repo": os.environ["REPO"],
