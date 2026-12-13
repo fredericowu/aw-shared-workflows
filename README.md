@@ -201,8 +201,10 @@ Four ways to get that block wrong, all of which fail silently:
   (aw-app-kb PR #17 was stuck exactly this way: Test and Build were separate
   workflows and only Test was listed). Find the names with
   `gh api repos/<owner>/<repo>/actions/workflows --jq '.workflows[].name'`,
-  then check which of them trigger on `pull_request` (open each file under
-  `.github/workflows/` and look at its `on:` block) and list all of those.
+  then use `gh pr checks <PR> --json name,workflow,bucket` on a representative
+  PR to identify the workflows that produce checks the merge gate waits for.
+  Include CI that runs on pushes to PR branches as well as CI triggered by
+  `pull_request`.
 - **The `|| github.event.workflow_run.head_branch` arm of the concurrency
   group is not cosmetic.** A `workflow_run` event has neither
   `pull_request.number` nor `issue.number`, so without it every such run in
