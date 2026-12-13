@@ -144,7 +144,8 @@ on:
   issue_comment:
     types: [created]
   # The CI workflow's `name:`, not its filename. "Test" here; "CI" on
-  # aw-stack. This is what makes the merge event-driven — see below.
+  # aw-stack. List EVERY workflow that gates merge, not just the tests
+  # (see the warning below). This is what makes the merge event-driven.
   workflow_run:
     workflows: ["Test"]
     types: [completed]
@@ -184,13 +185,26 @@ behaviours the release exists for.
 | `pull_request: synchronize` | A fix push to an already-reviewed PR is cleared to merge on green CI by itself, without a new deep review. |
 | `workflow_run: [completed]` on the caller's own CI | The merge re-attempts when CI *actually* finishes, however long that takes. This replaced a 20-minute poll that gave up — see below. |
 
-Three ways to get that block wrong, all of which fail silently:
+Four ways to get that block wrong, all of which fail silently:
 
 - **`workflows:` takes the CI workflow's `name:`** — the human string at the
   top of the file, not the filename and not the job id. Confirm it:
   `gh api repos/<owner>/<repo>/actions/workflows --jq '.workflows[].name'`.
   Rename the CI workflow later and nothing breaks loudly; merges on the
   slow-CI path just stop happening.
+- **List EVERY workflow that produces a merge-gating check on pull
+  requests, not just the test workflow.** If a gating check comes from a
+  workflow missing from `workflows:` (e.g. a separate `Build`), its
+  completion never re-triggers the merge. When the listed workflow finishes
+  first, the merge attempt logs `not merging yet — still running: <check>`
+  and exits green with no retry, leaving a fully green PR unmerged
+  (aw-app-kb PR #17 was stuck exactly this way: Test and Build were separate
+  workflows and only Test was listed). Find the names with
+  `gh api repos/<owner>/<repo>/actions/workflows --jq '.workflows[].name'`,
+  then use `gh pr checks <PR> --json name,workflow,bucket` on a representative
+  PR to identify the workflows that produce checks the merge gate waits for.
+  Include CI that runs on pushes to PR branches as well as CI triggered by
+  `pull_request`.
 - **The `|| github.event.workflow_run.head_branch` arm of the concurrency
   group is not cosmetic.** A `workflow_run` event has neither
   `pull_request.number` nor `issue.number`, so without it every such run in
