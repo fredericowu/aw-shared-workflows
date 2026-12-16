@@ -23,6 +23,10 @@ name: Code Review (reusable)
 #   `runs_on`        (optional) a JSON-encoded `runs-on` value. Default
 #                    `"ubuntu-latest"`; AP-MT passes `["self-hosted","aw-baremetal"]`
 #                    because its own CI and deploy already live on that runner.
+#                    When left at the default AND the caller repo is `tekflox/*`,
+#                    every job is routed to `["self-hosted","aw-baremetal"]`
+#                    (org runners). An explicit non-default caller value always
+#                    wins, and `fredericowu/*` stays on `ubuntu-latest`.
 #   `dispatch_url` / `event_url`
 #                    (optional) the Agents Platform base this loop talks to.
 #                    Defaults to the production deployment; separate inputs so a
@@ -383,7 +387,7 @@ jobs:
           )
         )
       )
-    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    runs-on: ${{ fromJSON(inputs.runs_on == '"ubuntu-latest"' && startsWith(github.repository, 'tekflox/') && '["self-hosted","aw-baremetal"]' || inputs.runs_on) }}
     outputs:
       allowed: ${{ steps.decide.outputs.allowed }}
       sha: ${{ steps.decide.outputs.sha }}
@@ -963,7 +967,7 @@ jobs:
     # provenance-gate (no AW-Run-Id trailer, a human PR) never blocks the review.
     needs: [gate, provenance-gate]
     if: ${{ !cancelled() && needs.gate.outputs.allowed == 'true' }}
-    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    runs-on: ${{ fromJSON(inputs.runs_on == '"ubuntu-latest"' && startsWith(github.repository, 'tekflox/') && '["self-hosted","aw-baremetal"]' || inputs.runs_on) }}
     outputs:
       # Read by `merge-attempt`'s same-run entry point, purely to decide
       # whether spawning that job is worth a runner at all. It is NOT the
@@ -2045,7 +2049,7 @@ jobs:
   provenance-gate:
     needs: gate
     if: needs.gate.outputs.allowed == 'true' || needs.gate.outputs.bypass == 'true'
-    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    runs-on: ${{ fromJSON(inputs.runs_on == '"ubuntu-latest"' && startsWith(github.repository, 'tekflox/') && '["self-hosted","aw-baremetal"]' || inputs.runs_on) }}
     timeout-minutes: 10
     steps:
       - name: Check for a stamped AW-Run-Id trailer and record it on the PR
@@ -2425,7 +2429,7 @@ jobs:
         needs.code-review.outputs.eligible == 'true' ||
         needs.gate.outputs.bypass == 'true'
       )
-    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    runs-on: ${{ fromJSON(inputs.runs_on == '"ubuntu-latest"' && startsWith(github.repository, 'tekflox/') && '["self-hosted","aw-baremetal"]' || inputs.runs_on) }}
     outputs:
       # The PR this job resolved (empty when none); on workflow_run the gate
       # is skipped and has no PR number.
@@ -3098,7 +3102,7 @@ jobs:
       github.event.action == 'closed' &&
       github.event.pull_request.merged == true &&
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    runs-on: ${{ fromJSON(inputs.runs_on == '"ubuntu-latest"' && startsWith(github.repository, 'tekflox/') && '["self-hosted","aw-baremetal"]' || inputs.runs_on) }}
     steps:
       - name: Report the merge to the platform
         continue-on-error: true
