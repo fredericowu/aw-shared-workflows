@@ -320,7 +320,8 @@ jobs:
         # gitleaks exits 1 on a finding by design; swallow it so the
         # Annotations panel doesn't show a red "failure" for this
         # report-only scan. The SARIF file is already written by then.
-        run: ./gitleaks detect --source . --report-format sarif --report-path gitleaks.sarif -v || true
+        # `--redact` masks secret values in the -v log output and in the SARIF.
+        run: ./gitleaks detect --source . --report-format sarif --report-path gitleaks.sarif -v --redact || true
       - name: Upload SARIF
         if: always() && inputs.sarif_upload
         uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4
