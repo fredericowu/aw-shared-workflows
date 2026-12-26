@@ -262,6 +262,14 @@ def test_the_gitleaks_detect_line_swallows_its_own_exit_code():
     )
 
 
+def test_the_gitleaks_detect_line_redacts_secret_values():
+    """`-v` prints each finding and the SARIF embeds the match; without
+    `--redact` both carry the plaintext secret into world-readable logs and
+    run artifacts."""
+    detect = _step_run_command("Run Gitleaks (secrets in git history)")
+    assert "--redact" in detect.split(), f"gitleaks detect must pass --redact: {detect!r}"
+
+
 def test_the_gitleaks_detect_line_writes_the_sarif_it_is_scanned_for():
     """`|| true` only stays safe because the report is already written by the
     time the exit code is discarded. A detect line that lost its
